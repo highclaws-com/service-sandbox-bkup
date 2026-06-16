@@ -20,14 +20,14 @@ jobs:
     steps:
     - uses: actions/checkout@v2
 
-    - name: Build image
-      run: docker build . --file Dockerfile --tag tmp
-
     - name: Docker registry login
       run: >
         echo "${{ secrets.GITHUB_TOKEN }}" | docker login ${{ env.REGISTRY }}
         -u ${{ github.actor }}
         --password-stdin
+
+    - name: Build image
+      run: docker build . --file Dockerfile --tag tmp
 
     - name: Push image
       run: |
