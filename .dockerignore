@@ -1,0 +1,32 @@
+# Git metadata
+.git
+.gitignore
+.gitmodules
+
+# Docker
+.dockerignore
+Dockerfile
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Testing / Linting
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# Logs
+*.log
+
+# OS
+.DS_Store
