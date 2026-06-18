@@ -253,7 +253,7 @@ def check_if_usage_under_quota(s3_client, quota, period_prefix, stats):
     return True
 
 
-def update_period_usage_stats(s3_client, period_prefix, stats):
+def save_usage_stats(s3_client, period_prefix, stats):
     stats_key = f"{period_prefix}-stats.json"
     lock_key = f"{period_prefix}-stats.lock"
 
@@ -305,10 +305,6 @@ def sync_jfs_files(s3_client, period_prefix, quota, src, dst):
     print(sync_output, end="", flush=True)
     print("Sandbox backup sync finished.", flush=True)
     return stats
-
-
-def save_usage_stats(s3_client, period_prefix, stats):
-    return update_period_usage_stats(s3_client, period_prefix, stats)
 
 
 def upload_mummy_metadata():
@@ -380,19 +376,12 @@ def backup_loop():
             continue
 
         touch_file(BKUP_DST, "last-backup-start.timestamp")
-        stats = sync_jfs_files(s3_client, period_prefix, quota, BKUP_SRC, BKUP_DST)
-
-        if stats is None:
-            print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
-            force_sync.wait(interval_seconds)
-            continue
-
-        touch_file(BKUP_DST, "last-backup-finish.timestamp")
-
-        upload_mummy_metadata()
-        if not save_usage_stats(s3_client, period_prefix, stats):
-            print("Fatal error updating usage stats. Terminating backup process.", flush=True)
-            os._exit(1)
+        if stats := sync_jfs_files(s3_client, period_prefix, quota, BKUP_SRC, BKUP_DST):
+            touch_file(BKUP_DST, "last-backup-finish.timestamp")
+            upload_mummy_metadata()
+            if not save_usage_stats(s3_client, period_prefix, stats):
+                print("Fatal error updating usage stats. Terminating backup process.", flush=True)
+                os._exit(1)
 
         print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
         force_sync.wait(interval_seconds)
