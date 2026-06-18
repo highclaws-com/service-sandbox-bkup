@@ -178,14 +178,14 @@ def release_lock(s3_client, lock_key, my_lock_id):
         pass
 
 
-def quota_timestamp_str(value):
+def timestamp_str(value):
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError("quota timestamp must include timezone")
     return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
-def quota_period_dir(quota):
+def validate_and_get_period_prefix(user_str, quota):
     for key in ("s3_quota", "sub_id", "month_start", "month_end"):
         if key not in quota:
             raise ValueError(f"quota.json missing {key}")
@@ -201,35 +201,22 @@ def quota_period_dir(quota):
     if not isinstance(quota["sub_id"], int):
         raise ValueError("quota.json sub_id must be an integer")
 
-    start = quota_timestamp_str(quota["month_start"])
-    end = quota_timestamp_str(quota["month_end"])
-    return f"sub-{quota['sub_id']}_{start}_{end}"
+    start = timestamp_str(quota["month_start"])
+    end = timestamp_str(quota["month_end"])
+    return f"{user_str}/sub-{quota['sub_id']}_{start}_{end}"
 
 
-def load_current_period_quota(s3_client, user_str):
-    quota_key = f"{user_str}/quota.json"
+def read_s3_json(s3_client, key, default=None):
     try:
-        # quota.json is single-writer config from billing. S3 object replacement is
-        # atomic, so readers see either the old quota file or the new one.
-        resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=quota_key)
-        quota = json.loads(resp["Body"].read().decode("utf-8"))
-        return quota, quota_period_dir(quota)
-    except Exception as e:
-        print(f"Failed to load quota file {USAGE_BUCKET_NAME}/{quota_key}: {e}", flush=True)
-        return None, None
-
-
-def read_current_period_usage_stats(s3_client, stats_key):
-    try:
-        resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key)
+        resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=key)
         return json.loads(resp["Body"].read().decode("utf-8"))
     except botocore.exceptions.ClientError as e:
-        if e.response['Error']['Code'] == 'NoSuchKey':
-            return {}
-        print(f"Unrecoverable error reading stats: {e}", flush=True)
+        if e.response['Error']['Code'] == 'NoSuchKey' and default is not None:
+            return dict(default) if isinstance(default, dict) else default
+        print(f"Unrecoverable error reading {USAGE_BUCKET_NAME}/{key}: {e}", flush=True)
         return None
     except Exception as e:
-        print(f"Error parsing or fetching stats: {e}", flush=True)
+        print(f"Error parsing or fetching {USAGE_BUCKET_NAME}/{key}: {e}", flush=True)
         return None
 
 
@@ -249,7 +236,7 @@ def update_usage_stats(stats, new_stats):
 
 def check_if_usage_under_quota(s3_client, quota, period_prefix, stats):
     stats_key = f"{period_prefix}-stats.json"
-    stats_data = read_current_period_usage_stats(s3_client, stats_key)
+    stats_data = read_s3_json(s3_client, stats_key, default={})
     if stats_data is None:
         return False
 
@@ -279,7 +266,7 @@ def update_period_usage_stats(s3_client, period_prefix, stats):
         return False
 
     try:
-        stats_data = read_current_period_usage_stats(s3_client, stats_key)
+        stats_data = read_s3_json(s3_client, stats_key, default={})
         if stats_data is None:
             return False
 
@@ -299,7 +286,7 @@ def update_period_usage_stats(s3_client, period_prefix, stats):
         release_lock(s3_client, lock_key, my_lock_id)
 
 
-def sync_jfs_files(src, dst, s3_client, quota, period_prefix):
+def sync_jfs_files(s3_client, period_prefix, quota, src, dst):
     global quota_exceeded
 
     print("Starting sandbox backup dry-run...", flush=True)
@@ -375,15 +362,25 @@ def backup_loop():
             pass
 
         user_str = JFS_S3_KEY_NAME.split("-")[0]
-        quota, period_dir = load_current_period_quota(s3_client, user_str)
+        quota_key = f"{user_str}/quota.json"
+        # quota.json is single-writer config from billing. S3 object replacement is
+        # atomic, so readers see either the old quota file or the new one.
+        quota = read_s3_json(s3_client, quota_key)
         if quota is None:
             print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
             force_sync.wait(interval_seconds)
             continue
 
-        period_prefix = f"{user_str}/{period_dir}"
+        try:
+            period_prefix = validate_and_get_period_prefix(user_str, quota)
+        except Exception as e:
+            print(f"Invalid quota file {USAGE_BUCKET_NAME}/{quota_key}: {e}", flush=True)
+            print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
+            force_sync.wait(interval_seconds)
+            continue
+
         touch_file(BKUP_DST, "last-backup-start.timestamp")
-        stats = sync_jfs_files(BKUP_SRC, BKUP_DST, s3_client, quota, period_prefix)
+        stats = sync_jfs_files(s3_client, period_prefix, quota, BKUP_SRC, BKUP_DST)
 
         if stats is None:
             print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
