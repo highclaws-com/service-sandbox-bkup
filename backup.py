@@ -201,7 +201,7 @@ def quota_period_dir(quota):
     return f"sub-{quota['sub_id']}_{start}_{end}"
 
 
-def load_quota(s3_client, user_str):
+def load_current_period_quota(s3_client, user_str):
     quota_key = f"{user_str}/quota.json"
     try:
         # quota.json is single-writer config from billing. S3 object replacement is
@@ -214,7 +214,7 @@ def load_quota(s3_client, user_str):
         return None, None
 
 
-def read_period_usage_stats(s3_client, stats_key):
+def read_current_period_usage_stats(s3_client, stats_key):
     try:
         resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key)
         return json.loads(resp["Body"].read().decode("utf-8"))
@@ -228,33 +228,21 @@ def read_period_usage_stats(s3_client, stats_key):
         return None
 
 
-def apply_usage_stats(stats_data, stats):
+def update_usage_stats(stats, new_stats):
     for key in USAGE_QUOTA_KEYS:
-        stats_data.setdefault(key, 0)
+        stats.setdefault(key, 0)
 
     for key, spec in USAGE_QUOTA_KEYS.items():
         usage_type = spec["type"]
         if usage_type == "counter":
-            stats_data[key] += stats[key]
+            stats[key] += new_stats[key]
         elif usage_type == "gauge":
-            stats_data[key] = stats[key]
+            stats[key] = new_stats[key]
         else:
             raise NotImplementedError(f"Unsupported usage quota type: {usage_type}")
 
 
-def check_quota(stats_data, quota):
-    for key in USAGE_QUOTA_KEYS:
-        if stats_data[key] > quota["s3_quota"][key]:
-            print(
-                f"Usage quota exceeded for {key}: "
-                f"used={stats_data[key]} quota={quota['s3_quota'][key]}",
-                flush=True,
-            )
-            return False
-    return True
-
-
-def check_usage_quota(stats):
+def check_if_usage_under_quota(stats):
     user_str = JFS_S3_KEY_NAME.split("-")[0]
 
     s3_client = boto3.client(
@@ -264,41 +252,26 @@ def check_usage_quota(stats):
         aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
     )
 
-    quota, period_dir = load_quota(s3_client, user_str)
+    quota, period_dir = load_current_period_quota(s3_client, user_str)
     if quota is None:
         return False
 
     stats_key = f"{user_str}/{period_dir}-stats.json"
-    stats_data = read_period_usage_stats(s3_client, stats_key)
+    stats_data = read_current_period_usage_stats(s3_client, stats_key)
     if stats_data is None:
         return False
 
     projected_stats = dict(stats_data)
-    apply_usage_stats(projected_stats, stats)
-    return check_quota(projected_stats, quota)
-
-
-def update_usage_stats(stats):
-    user_str = JFS_S3_KEY_NAME.split("-")[0]
-
-    s3_client = boto3.client(
-        "s3",
-        endpoint_url=JFS_S3_ENDPOINT,
-        aws_access_key_id=AWS_ACCESS_KEY_ID,
-        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-    )
-
-    try:
-        s3_client.create_bucket(Bucket=USAGE_BUCKET_NAME)
-    except Exception:
-        pass
-
-    _, period_dir = load_quota(s3_client, user_str)
-    if period_dir is None:
-        return False
-
-    period_prefix = f"{user_str}/{period_dir}"
-    return update_period_usage_stats(s3_client, period_prefix, stats)
+    update_usage_stats(projected_stats, stats)
+    for key in USAGE_QUOTA_KEYS:
+        if projected_stats[key] > quota["s3_quota"][key]:
+            print(
+                f"Usage quota exceeded for {key}: "
+                f"used={projected_stats[key]} quota={quota['s3_quota'][key]}",
+                flush=True,
+            )
+            return False
+    return True
 
 
 def update_period_usage_stats(s3_client, period_prefix, stats):
@@ -314,11 +287,11 @@ def update_period_usage_stats(s3_client, period_prefix, stats):
         return False
 
     try:
-        stats_data = read_period_usage_stats(s3_client, stats_key)
+        stats_data = read_current_period_usage_stats(s3_client, stats_key)
         if stats_data is None:
             return False
 
-        apply_usage_stats(stats_data, stats)
+        update_usage_stats(stats_data, stats)
 
         try:
             s3_client.put_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key,
@@ -340,7 +313,7 @@ def sync_jfs_files(src, dst):
     print(dry_output, end="", flush=True)
     stats = extract_billable_stats(dry_output)
 
-    if not check_usage_quota(stats):
+    if not check_if_usage_under_quota(stats):
         print("S3 usage quota exceeded. Skipping backup sync.", flush=True)
         return None
 
@@ -349,6 +322,29 @@ def sync_jfs_files(src, dst):
     print(sync_output, end="", flush=True)
     print("Sandbox backup sync finished.", flush=True)
     return stats
+
+
+def save_usage_stats(stats):
+    user_str = JFS_S3_KEY_NAME.split("-")[0]
+
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=JFS_S3_ENDPOINT,
+        aws_access_key_id=AWS_ACCESS_KEY_ID,
+        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+    )
+
+    try:
+        s3_client.create_bucket(Bucket=USAGE_BUCKET_NAME)
+    except Exception:
+        pass
+
+    _, period_dir = load_current_period_quota(s3_client, user_str)
+    if period_dir is None:
+        return False
+
+    period_prefix = f"{user_str}/{period_dir}"
+    return update_period_usage_stats(s3_client, period_prefix, stats)
 
 
 def upload_mummy_metadata():
@@ -399,7 +395,7 @@ def backup_loop():
             continue
 
         upload_mummy_metadata()
-        if not update_usage_stats(stats):
+        if not save_usage_stats(stats):
             print("Fatal error updating usage stats. Terminating backup process.", flush=True)
             os._exit(1)
 
