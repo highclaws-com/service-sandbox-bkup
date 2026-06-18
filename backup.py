@@ -141,6 +141,26 @@ def extract_billable_stats(output):
     return stats
 
 
+def estimate_R2_cost_cents(stats):
+    """Compute cost in cents from raw usage metrics using R2 pricing.
+
+    Storage:    1.5 cents per GB-month
+    Class A Ops (PutObject): 450 cents per 1,000,000 requests
+    JuiceFS chunks files into 4MB blocks; each file + each 4MB chunk is a PutObject.
+    """
+    total_bytes = stats.get("total_bytes", 0)
+    transferred_files = stats.get("transferred_files", 0)
+    transferred_bytes = stats.get("transferred_bytes", 0)
+
+    gb_stored = total_bytes / (1024**3)
+    storage_cents = gb_stored * 1.5
+
+    estimated_puts = transferred_files + (transferred_bytes / (4 * 1024**2))
+    ops_cents = estimated_puts * 450.0 / 1_000_000
+
+    return int(storage_cents + ops_cents)
+
+
 def acquire_lock(s3_client, lock_key, my_lock_id):
     while True:
         try:
@@ -186,17 +206,12 @@ def timestamp_str(value):
 
 
 def validate_and_get_period_prefix(user_str, quota):
-    for key in ("s3_quota", "sub_id", "month_start", "month_end"):
+    for key in ("monthly_quota__s3_cents", "sub_id", "month_start", "month_end"):
         if key not in quota:
             raise ValueError(f"quota.json missing {key}")
 
-    if not isinstance(quota["s3_quota"], dict):
-        raise ValueError("quota.json s3_quota must be an object")
-
-    for key in USAGE_QUOTA_KEYS:
-        value = quota["s3_quota"].get(key)
-        if not isinstance(value, int) or value < 0:
-            raise ValueError(f"quota.json s3_quota.{key} must be a non-negative integer")
+    if not isinstance(quota["monthly_quota__s3_cents"], int) or quota["monthly_quota__s3_cents"] < 0:
+        raise ValueError("quota.json monthly_quota__s3_cents must be a non-negative integer")
 
     if not isinstance(quota["sub_id"], int):
         raise ValueError("quota.json sub_id must be an integer")
@@ -242,14 +257,16 @@ def check_if_usage_under_quota(s3_client, quota, period_prefix, stats):
 
     projected_stats = dict(stats_data)
     update_usage_stats(projected_stats, stats)
-    for key in USAGE_QUOTA_KEYS:
-        if projected_stats[key] > quota["s3_quota"][key]:
-            print(
-                f"Usage quota exceeded for {key}: "
-                f"used={projected_stats[key]} quota={quota['s3_quota'][key]}",
-                flush=True,
-            )
-            return False
+    projected_cents = estimate_R2_cost_cents(projected_stats)
+    budget_cents = quota["monthly_quota__s3_cents"]
+
+    if projected_cents > budget_cents:
+        print(
+            f"S3 usage budget exceeded: "
+            f"projected={projected_cents}¢ budget={budget_cents}¢",
+            flush=True,
+        )
+        return False
     return True
 
 
@@ -274,6 +291,7 @@ def save_usage_stats(s3_client, period_prefix, stats):
             return False
 
         update_usage_stats(stats_data, stats)
+        stats_data["used_s3_cents"] = estimate_R2_cost_cents(stats_data)
 
         try:
             s3_client.put_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key,
