@@ -24,6 +24,28 @@ EXCLUDES = [
     "/last-backup-finish.timestamp",
 ]
 USAGE_BUCKET_NAME = "sandbox-usage"
+USAGE_QUOTA_KEYS = {
+    "transferred_files": {
+        "type": "counter",
+        "rsync_key": "Number of regular files transferred",
+    },
+    "transferred_bytes": {
+        "type": "counter",
+        "rsync_key": "Total transferred file size",
+    },
+    "deleted_entries": {
+        "type": "counter",
+        "rsync_key": "*deleting",
+    },
+    "total_files": {
+        "type": "gauge",
+        "rsync_key": "Number of files",
+    },
+    "total_bytes": {
+        "type": "gauge",
+        "rsync_key": "Total file size",
+    },
+}
 
 force_sync = threading.Event()
 app = FastAPI()
@@ -92,26 +114,18 @@ def extract_value(output, name):
 
 
 def extract_billable_stats(output):
-    transferred_files = extract_value(output, "Number of regular files transferred")
-    transferred_bytes = extract_value(output, "Total transferred file size")
-    total_files = extract_value(output, "Number of files")
-    total_bytes = extract_value(output, "Total file size")
-    deleted_items = sum(1 for line in output.splitlines() if "*deleting" in line)
+    stats = {}
+    for key, spec in USAGE_QUOTA_KEYS.items():
+        if spec["rsync_key"] == "*deleting":
+            stats[key] = sum(1 for line in output.splitlines() if "*deleting" in line)
+        else:
+            stats[key] = extract_value(output, spec["rsync_key"])
 
     print("Backup dry-run billable estimate (R2 Upper Bounds):", flush=True)
-    print(f"  transferred files (Class A Ops base): {transferred_files}", flush=True)
-    print(f"  transferred bytes (Class A Ops chunking): {transferred_bytes}", flush=True)
-    print(f"  total files (Storage proxy): {total_files}", flush=True)
-    print(f"  total bytes (Storage proxy): {total_bytes}", flush=True)
-    print(f"  deleted entries (Free in R2): {deleted_items}", flush=True)
+    for key in USAGE_QUOTA_KEYS:
+        print(f"  {key}: {stats[key]}", flush=True)
 
-    return {
-        "transferred_files": transferred_files,
-        "transferred_bytes": transferred_bytes,
-        "total_files": total_files,
-        "total_bytes": total_bytes,
-        "deleted_entries": deleted_items
-    }
+    return stats
 
 
 def acquire_lock(s3_client, lock_key, my_lock_id):
@@ -151,11 +165,37 @@ def release_lock(s3_client, lock_key, my_lock_id):
         pass
 
 
-def update_usage_stats(new_stats):
+def quota_timestamp_str(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError("quota timestamp must include timezone")
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def quota_period_dir(quota):
+    for key in ("s3_quota", "sub_id", "month_start", "month_end"):
+        if key not in quota:
+            raise ValueError(f"quota.json missing {key}")
+
+    if not isinstance(quota["s3_quota"], dict):
+        raise ValueError("quota.json s3_quota must be an object")
+
+    for key in USAGE_QUOTA_KEYS:
+        value = quota["s3_quota"].get(key)
+        if not isinstance(value, int) or value < 0:
+            raise ValueError(f"quota.json s3_quota.{key} must be a non-negative integer")
+
+    if not isinstance(quota["sub_id"], int):
+        raise ValueError("quota.json sub_id must be an integer")
+
+    start = quota_timestamp_str(quota["month_start"])
+    end = quota_timestamp_str(quota["month_end"])
+    return f"sub-{quota['sub_id']}_{start}_{end}"
+
+
+def update_usage_stats(stats):
     bucket_key = os.environ["JFS_S3_KEY_NAME"]
     user_str = bucket_key.split("-")[0]
-    stats_key = f"{user_str}/stats.json"
-    lock_key = f"{user_str}/stats.lock"
 
     s3_client = boto3.client(
         "s3",
@@ -169,8 +209,28 @@ def update_usage_stats(new_stats):
     except Exception:
         pass
 
+    quota_key = f"{user_str}/quota.json"
+    try:
+        # quota.json is single-writer config from billing. S3 object replacement is
+        # atomic, so readers see either the old quota file or the new one.
+        resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=quota_key)
+        quota = json.loads(resp["Body"].read().decode("utf-8"))
+        period_dir = quota_period_dir(quota)
+    except Exception as e:
+        print(f"Failed to load quota file {USAGE_BUCKET_NAME}/{quota_key}: {e}", flush=True)
+        return False
+
+    period_prefix = f"{user_str}/{period_dir}"
+    return update_period_usage_stats(s3_client, period_prefix, stats)
+
+
+def update_period_usage_stats(s3_client, period_prefix, stats):
+    stats_key = f"{period_prefix}-stats.json"
+    lock_key = f"{period_prefix}-stats.lock"
+
     my_lock_id = str(uuid.uuid4())
 
+    # stats.json is read-modify-write state, so it needs a lock to avoid lost updates.
     print("Acquiring S3 lock for usage stats...", flush=True)
     if not acquire_lock(s3_client, lock_key, my_lock_id):
         print("Failed to acquire lock for usage stats update.", flush=True)
@@ -190,26 +250,21 @@ def update_usage_stats(new_stats):
             print(f"Error parsing or fetching stats: {e}", flush=True)
             return False
 
-        if bucket_key not in stats_data:
-            stats_data[bucket_key] = {
-                "transferred_files": 0,
-                "transferred_bytes": 0,
-                "deleted_entries": 0,
-                "current_total_files": 0,
-                "current_total_bytes": 0
-            }
+        for key in USAGE_QUOTA_KEYS:
+            stats_data.setdefault(key, 0)
 
-        # Counters (accumulate)
-        stats_data[bucket_key]["transferred_files"] += new_stats["transferred_files"]
-        stats_data[bucket_key]["transferred_bytes"] += new_stats["transferred_bytes"]
-        stats_data[bucket_key]["deleted_entries"] += new_stats["deleted_entries"]
-
-        # Gauges (overwrite with latest snapshot)
-        stats_data[bucket_key]["current_total_files"] = new_stats["total_files"]
-        stats_data[bucket_key]["current_total_bytes"] = new_stats["total_bytes"]
+        for key, spec in USAGE_QUOTA_KEYS.items():
+            usage_type = spec["type"]
+            if usage_type == "counter":
+                stats_data[key] += stats[key]
+            elif usage_type == "gauge":
+                stats_data[key] = stats[key]
+            else:
+                raise NotImplementedError(f"Unsupported usage quota type: {usage_type}")
 
         try:
-            s3_client.put_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key, Body=json.dumps(stats_data, indent=2))
+            s3_client.put_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key,
+                                 Body=json.dumps(stats_data, indent=2))
         except Exception as e:
             print(f"Unrecoverable error writing stats: {e}", flush=True)
             return False
