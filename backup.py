@@ -57,6 +57,7 @@ USAGE_QUOTA_KEYS = {
 }
 
 force_sync = threading.Event()
+quota_exceeded = False
 app = FastAPI()
 
 
@@ -81,7 +82,11 @@ def get_last_time():
         except Exception:
             pass
 
-    return {"start_time": start_time, "end_time": end_time}
+    return {
+        "start_time": start_time,
+        "end_time": end_time,
+        "quota_exceeded": quota_exceeded,
+    }
 
 
 @app.post("/api/v1/trigger")
@@ -242,21 +247,8 @@ def update_usage_stats(stats, new_stats):
             raise NotImplementedError(f"Unsupported usage quota type: {usage_type}")
 
 
-def check_if_usage_under_quota(stats):
-    user_str = JFS_S3_KEY_NAME.split("-")[0]
-
-    s3_client = boto3.client(
-        "s3",
-        endpoint_url=JFS_S3_ENDPOINT,
-        aws_access_key_id=AWS_ACCESS_KEY_ID,
-        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-    )
-
-    quota, period_dir = load_current_period_quota(s3_client, user_str)
-    if quota is None:
-        return False
-
-    stats_key = f"{user_str}/{period_dir}-stats.json"
+def check_if_usage_under_quota(s3_client, quota, period_prefix, stats):
+    stats_key = f"{period_prefix}-stats.json"
     stats_data = read_current_period_usage_stats(s3_client, stats_key)
     if stats_data is None:
         return False
@@ -307,16 +299,20 @@ def update_period_usage_stats(s3_client, period_prefix, stats):
         release_lock(s3_client, lock_key, my_lock_id)
 
 
-def sync_jfs_files(src, dst):
+def sync_jfs_files(src, dst, s3_client, quota, period_prefix):
+    global quota_exceeded
+
     print("Starting sandbox backup dry-run...", flush=True)
     dry_output = run(rsync_cmd(src, dst, dry_run=True))
     print(dry_output, end="", flush=True)
     stats = extract_billable_stats(dry_output)
 
-    if not check_if_usage_under_quota(stats):
+    if not check_if_usage_under_quota(s3_client, quota, period_prefix, stats):
+        quota_exceeded = True
         print("S3 usage quota exceeded. Skipping backup sync.", flush=True)
         return None
 
+    quota_exceeded = False
     print("Starting sandbox backup sync...", flush=True)
     sync_output = run(rsync_cmd(src, dst))
     print(sync_output, end="", flush=True)
@@ -324,26 +320,7 @@ def sync_jfs_files(src, dst):
     return stats
 
 
-def save_usage_stats(stats):
-    user_str = JFS_S3_KEY_NAME.split("-")[0]
-
-    s3_client = boto3.client(
-        "s3",
-        endpoint_url=JFS_S3_ENDPOINT,
-        aws_access_key_id=AWS_ACCESS_KEY_ID,
-        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
-    )
-
-    try:
-        s3_client.create_bucket(Bucket=USAGE_BUCKET_NAME)
-    except Exception:
-        pass
-
-    _, period_dir = load_current_period_quota(s3_client, user_str)
-    if period_dir is None:
-        return False
-
-    period_prefix = f"{user_str}/{period_dir}"
+def save_usage_stats(s3_client, period_prefix, stats):
     return update_period_usage_stats(s3_client, period_prefix, stats)
 
 
@@ -385,17 +362,38 @@ def backup_loop():
     while True:
         force_sync.clear()
 
+        s3_client = boto3.client(
+            "s3",
+            endpoint_url=JFS_S3_ENDPOINT,
+            aws_access_key_id=AWS_ACCESS_KEY_ID,
+            aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+        )
+
+        try:
+            s3_client.create_bucket(Bucket=USAGE_BUCKET_NAME)
+        except Exception:
+            pass
+
+        user_str = JFS_S3_KEY_NAME.split("-")[0]
+        quota, period_dir = load_current_period_quota(s3_client, user_str)
+        if quota is None:
+            print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
+            force_sync.wait(interval_seconds)
+            continue
+
+        period_prefix = f"{user_str}/{period_dir}"
         touch_file(BKUP_DST, "last-backup-start.timestamp")
-        stats = sync_jfs_files(BKUP_SRC, BKUP_DST)
-        touch_file(BKUP_DST, "last-backup-finish.timestamp")
+        stats = sync_jfs_files(BKUP_SRC, BKUP_DST, s3_client, quota, period_prefix)
 
         if stats is None:
             print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
             force_sync.wait(interval_seconds)
             continue
 
+        touch_file(BKUP_DST, "last-backup-finish.timestamp")
+
         upload_mummy_metadata()
-        if not save_usage_stats(stats):
+        if not save_usage_stats(s3_client, period_prefix, stats):
             print("Fatal error updating usage stats. Terminating backup process.", flush=True)
             os._exit(1)
 
