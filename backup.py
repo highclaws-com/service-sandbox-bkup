@@ -266,6 +266,9 @@ def save_usage_stats(s3_client, period_prefix, stats):
         return False
 
     try:
+        # Re-read stats while holding the lock. The quota pre-check used a projection
+        # from an earlier read, but another sandbox may have saved stats before us.
+        # Writing that old projection would lose their update.
         stats_data = read_s3_json(s3_client, stats_key, default={})
         if stats_data is None:
             return False
