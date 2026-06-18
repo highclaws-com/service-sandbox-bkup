@@ -24,6 +24,15 @@ EXCLUDES = [
     "/last-backup-finish.timestamp",
 ]
 USAGE_BUCKET_NAME = "sandbox-usage"
+BKUP_SRC = os.environ["BKUP_SRC"]
+BKUP_DST = os.environ["BKUP_DST"]
+BKUP_INTERVAL_HOURS = int(os.environ["BKUP_INTERVAL_HOURS"])
+JFS_S3_KEY_NAME = os.environ["JFS_S3_KEY_NAME"]
+JFS_S3_ENDPOINT = os.environ["JFS_S3_ENDPOINT"]
+JFS_S3_BUCKET_NAME = os.environ["JFS_S3_BUCKET_NAME"]
+JFS_META_BKUP = os.environ["JFS_META_BKUP"]
+AWS_ACCESS_KEY_ID = os.environ["AWS_ACCESS_KEY_ID"]
+AWS_SECRET_ACCESS_KEY = os.environ["AWS_SECRET_ACCESS_KEY"]
 USAGE_QUOTA_KEYS = {
     "transferred_files": {
         "type": "counter",
@@ -53,9 +62,8 @@ app = FastAPI()
 
 @app.get("/api/v1/last_time")
 def get_last_time():
-    dst = os.environ["BKUP_DST"]
-    start_file = os.path.join(dst, "last-backup-start.timestamp")
-    finish_file = os.path.join(dst, "last-backup-finish.timestamp")
+    start_file = os.path.join(BKUP_DST, "last-backup-start.timestamp")
+    finish_file = os.path.join(BKUP_DST, "last-backup-finish.timestamp")
 
     start_time = None
     if os.path.exists(start_file):
@@ -193,15 +201,91 @@ def quota_period_dir(quota):
     return f"sub-{quota['sub_id']}_{start}_{end}"
 
 
-def update_usage_stats(stats):
-    bucket_key = os.environ["JFS_S3_KEY_NAME"]
-    user_str = bucket_key.split("-")[0]
+def load_quota(s3_client, user_str):
+    quota_key = f"{user_str}/quota.json"
+    try:
+        # quota.json is single-writer config from billing. S3 object replacement is
+        # atomic, so readers see either the old quota file or the new one.
+        resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=quota_key)
+        quota = json.loads(resp["Body"].read().decode("utf-8"))
+        return quota, quota_period_dir(quota)
+    except Exception as e:
+        print(f"Failed to load quota file {USAGE_BUCKET_NAME}/{quota_key}: {e}", flush=True)
+        return None, None
+
+
+def read_period_usage_stats(s3_client, stats_key):
+    try:
+        resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key)
+        return json.loads(resp["Body"].read().decode("utf-8"))
+    except botocore.exceptions.ClientError as e:
+        if e.response['Error']['Code'] == 'NoSuchKey':
+            return {}
+        print(f"Unrecoverable error reading stats: {e}", flush=True)
+        return None
+    except Exception as e:
+        print(f"Error parsing or fetching stats: {e}", flush=True)
+        return None
+
+
+def apply_usage_stats(stats_data, stats):
+    for key in USAGE_QUOTA_KEYS:
+        stats_data.setdefault(key, 0)
+
+    for key, spec in USAGE_QUOTA_KEYS.items():
+        usage_type = spec["type"]
+        if usage_type == "counter":
+            stats_data[key] += stats[key]
+        elif usage_type == "gauge":
+            stats_data[key] = stats[key]
+        else:
+            raise NotImplementedError(f"Unsupported usage quota type: {usage_type}")
+
+
+def check_quota(stats_data, quota):
+    for key in USAGE_QUOTA_KEYS:
+        if stats_data[key] > quota["s3_quota"][key]:
+            print(
+                f"Usage quota exceeded for {key}: "
+                f"used={stats_data[key]} quota={quota['s3_quota'][key]}",
+                flush=True,
+            )
+            return False
+    return True
+
+
+def check_usage_quota(stats):
+    user_str = JFS_S3_KEY_NAME.split("-")[0]
 
     s3_client = boto3.client(
         "s3",
-        endpoint_url=os.environ["JFS_S3_ENDPOINT"],
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+        endpoint_url=JFS_S3_ENDPOINT,
+        aws_access_key_id=AWS_ACCESS_KEY_ID,
+        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
+    )
+
+    quota, period_dir = load_quota(s3_client, user_str)
+    if quota is None:
+        return False
+
+    stats_key = f"{user_str}/{period_dir}-stats.json"
+    stats_data = read_period_usage_stats(s3_client, stats_key)
+    if stats_data is None:
+        return False
+
+    projected_stats = dict(stats_data)
+    apply_usage_stats(projected_stats, stats)
+    return check_quota(projected_stats, quota)
+
+
+def update_usage_stats(stats):
+    user_str = JFS_S3_KEY_NAME.split("-")[0]
+
+    s3_client = boto3.client(
+        "s3",
+        endpoint_url=JFS_S3_ENDPOINT,
+        aws_access_key_id=AWS_ACCESS_KEY_ID,
+        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
     )
 
     try:
@@ -209,15 +293,8 @@ def update_usage_stats(stats):
     except Exception:
         pass
 
-    quota_key = f"{user_str}/quota.json"
-    try:
-        # quota.json is single-writer config from billing. S3 object replacement is
-        # atomic, so readers see either the old quota file or the new one.
-        resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=quota_key)
-        quota = json.loads(resp["Body"].read().decode("utf-8"))
-        period_dir = quota_period_dir(quota)
-    except Exception as e:
-        print(f"Failed to load quota file {USAGE_BUCKET_NAME}/{quota_key}: {e}", flush=True)
+    _, period_dir = load_quota(s3_client, user_str)
+    if period_dir is None:
         return False
 
     period_prefix = f"{user_str}/{period_dir}"
@@ -237,30 +314,11 @@ def update_period_usage_stats(s3_client, period_prefix, stats):
         return False
 
     try:
-        try:
-            resp = s3_client.get_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key)
-            stats_data = json.loads(resp["Body"].read().decode("utf-8"))
-        except botocore.exceptions.ClientError as e:
-            if e.response['Error']['Code'] == 'NoSuchKey':
-                stats_data = {}
-            else:
-                print(f"Unrecoverable error reading stats: {e}", flush=True)
-                return False
-        except Exception as e:
-            print(f"Error parsing or fetching stats: {e}", flush=True)
+        stats_data = read_period_usage_stats(s3_client, stats_key)
+        if stats_data is None:
             return False
 
-        for key in USAGE_QUOTA_KEYS:
-            stats_data.setdefault(key, 0)
-
-        for key, spec in USAGE_QUOTA_KEYS.items():
-            usage_type = spec["type"]
-            if usage_type == "counter":
-                stats_data[key] += stats[key]
-            elif usage_type == "gauge":
-                stats_data[key] = stats[key]
-            else:
-                raise NotImplementedError(f"Unsupported usage quota type: {usage_type}")
+        apply_usage_stats(stats_data, stats)
 
         try:
             s3_client.put_object(Bucket=USAGE_BUCKET_NAME, Key=stats_key,
@@ -282,6 +340,10 @@ def sync_jfs_files(src, dst):
     print(dry_output, end="", flush=True)
     stats = extract_billable_stats(dry_output)
 
+    if not check_usage_quota(stats):
+        print("S3 usage quota exceeded. Skipping backup sync.", flush=True)
+        return None
+
     print("Starting sandbox backup sync...", flush=True)
     sync_output = run(rsync_cmd(src, dst))
     print(sync_output, end="", flush=True)
@@ -291,22 +353,21 @@ def sync_jfs_files(src, dst):
 
 def upload_mummy_metadata():
     metadata_path = Path("/tmp/jfs_metadata.json")
-    bucket_key = os.environ["JFS_S3_KEY_NAME"]
-    mummy_key = f"{bucket_key}/mummy/metadata.json"
+    mummy_key = f"{JFS_S3_KEY_NAME}/mummy/metadata.json"
 
     print("Dumping backup JuiceFS metadata...", flush=True)
-    run(["juicefs", "dump", os.environ["JFS_META_BKUP"], str(metadata_path)])
+    run(["juicefs", "dump", JFS_META_BKUP, str(metadata_path)])
 
     print(f"Uploading mummy metadata to {mummy_key}...", flush=True)
     s3_client = boto3.client(
         "s3",
-        endpoint_url=os.environ["JFS_S3_ENDPOINT"],
-        aws_access_key_id=os.environ["AWS_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["AWS_SECRET_ACCESS_KEY"],
+        endpoint_url=JFS_S3_ENDPOINT,
+        aws_access_key_id=AWS_ACCESS_KEY_ID,
+        aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
     )
     with metadata_path.open("rb") as f:
         s3_client.put_object(
-            Bucket=os.environ["JFS_S3_BUCKET_NAME"],
+            Bucket=JFS_S3_BUCKET_NAME,
             Key=mummy_key,
             Body=f,
         )
@@ -323,24 +384,26 @@ def touch_file(dst, filename):
 
 
 def backup_loop():
-    src = os.environ["BKUP_SRC"]
-    dst = os.environ["BKUP_DST"]
-    interval_hours = int(os.environ["BKUP_INTERVAL_HOURS"])
-    interval_seconds = interval_hours * 3600
+    interval_seconds = BKUP_INTERVAL_HOURS * 3600
 
     while True:
         force_sync.clear()
 
-        touch_file(dst, "last-backup-start.timestamp")
-        stats = sync_jfs_files(src, dst)
-        touch_file(dst, "last-backup-finish.timestamp")
+        touch_file(BKUP_DST, "last-backup-start.timestamp")
+        stats = sync_jfs_files(BKUP_SRC, BKUP_DST)
+        touch_file(BKUP_DST, "last-backup-finish.timestamp")
+
+        if stats is None:
+            print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
+            force_sync.wait(interval_seconds)
+            continue
 
         upload_mummy_metadata()
         if not update_usage_stats(stats):
             print("Fatal error updating usage stats. Terminating backup process.", flush=True)
             os._exit(1)
 
-        print(f"Sleeping {interval_hours}h.", flush=True)
+        print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
         force_sync.wait(interval_seconds)
 
 
