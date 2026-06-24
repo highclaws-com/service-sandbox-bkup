@@ -217,8 +217,7 @@ def validate_and_get_period_prefix(user_str, quota):
         raise ValueError("quota.json sub_id must be an integer")
 
     start = timestamp_str(quota["month_start"])
-    end = timestamp_str(quota["month_end"])
-    return f"{user_str}/sub-{quota['sub_id']}_{start}_{end}"
+    return f"{user_str}/sub-{quota['sub_id']}_{start}"
 
 
 def read_s3_json(s3_client, key, default=None):
