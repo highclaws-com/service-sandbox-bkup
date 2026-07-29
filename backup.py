@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import signal
@@ -158,7 +159,7 @@ def estimate_R2_cost_cents(stats):
     estimated_puts = transferred_files + (transferred_bytes / (4 * 1024**2))
     ops_cents = estimated_puts * 450.0 / 1_000_000
 
-    return int(storage_cents + ops_cents)
+    return math.ceil(storage_cents + ops_cents)
 
 
 def acquire_lock(s3_client, lock_key, my_lock_id):
