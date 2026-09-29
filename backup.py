@@ -243,7 +243,7 @@ def update_usage_stats(stats, new_stats):
         elif usage_type == "gauge":
             # Gauges are kept per bucket so sandboxes of the same user do not
             # overwrite each other, e.g. {"user5-A": 30, "user5-B": 20}.
-            stats[key] = {**stats.get(key, {}), JFS_S3_KEY_NAME: new_stats[key]}
+            stats.setdefault(key, {})[JFS_S3_KEY_NAME] = new_stats[key]
         else:
             raise NotImplementedError(f"Unsupported usage quota type: {usage_type}")
 
