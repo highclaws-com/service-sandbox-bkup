@@ -149,7 +149,7 @@ def estimate_R2_cost_cents(stats):
     Class A Ops (PutObject): 450 cents per 1,000,000 requests
     JuiceFS chunks files into 4MB blocks; each file + each 4MB chunk is a PutObject.
     """
-    total_bytes = stats.get("total_bytes", 0)
+    total_bytes = sum(stats.get("total_bytes", {}).values())
     transferred_files = stats.get("transferred_files", 0)
     transferred_bytes = stats.get("transferred_bytes", 0)
 
@@ -236,15 +236,14 @@ def read_s3_json(s3_client, key, default=None):
 
 
 def update_usage_stats(stats, new_stats):
-    for key in USAGE_QUOTA_KEYS:
-        stats.setdefault(key, 0)
-
     for key, spec in USAGE_QUOTA_KEYS.items():
         usage_type = spec["type"]
         if usage_type == "counter":
-            stats[key] += new_stats[key]
+            stats[key] = stats.get(key, 0) + new_stats[key]
         elif usage_type == "gauge":
-            stats[key] = new_stats[key]
+            # Gauges are kept per bucket so sandboxes of the same user do not
+            # overwrite each other, e.g. {"user5-A": 30, "user5-B": 20}.
+            stats[key] = {**stats.get(key, {}), JFS_S3_KEY_NAME: new_stats[key]}
         else:
             raise NotImplementedError(f"Unsupported usage quota type: {usage_type}")
 
