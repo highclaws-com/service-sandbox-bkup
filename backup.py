@@ -4,8 +4,10 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
+import traceback
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -407,9 +409,21 @@ def backup_loop():
         force_sync.wait(interval_seconds)
 
 
+def backup_loop_or_exit():
+    # Any backup failure (e.g. rsync exit 24) exits the whole process, so the
+    # container's restart policy retries instead of leaving the API serving
+    # with a dead backup thread.
+    try:
+        backup_loop()
+    except BaseException:
+        traceback.print_exc()
+        sys.stdout.flush()
+        os._exit(1)
+
+
 def main():
     signal.signal(signal.SIGUSR1, signal_sync)
-    t = threading.Thread(target=backup_loop, daemon=True)
+    t = threading.Thread(target=backup_loop_or_exit, daemon=True)
     t.start()
     uvicorn.run(app, host="0.0.0.0", port=8000)
 
