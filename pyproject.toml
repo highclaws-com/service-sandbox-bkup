@@ -1,0 +1,10 @@
+[project]
+name = "sandbox_bkup"
+version = "0.1.0"
+description = "Sandbox JuiceFS backup service"
+requires-python = ">=3.13"
+dependencies = [
+    "boto3>=1.35,<2",
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.32,<1",
+]
