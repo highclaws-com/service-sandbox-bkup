@@ -27,6 +27,9 @@ EXCLUDES = [
     "/last-backup-finish.timestamp",
 ]
 USAGE_BUCKET_NAME = "sandbox-usage"
+# 23/24: rsync skipped unreadable/vanished files but synced the rest. Raising on
+# them would skip upload_mummy_metadata() forever, leaving R2 metadata stale.
+RSYNC_OK_CODES = (0, 23, 24)
 BKUP_SRC = os.environ["BKUP_SRC"]
 BKUP_DST = os.environ["BKUP_DST"]
 BKUP_INTERVAL_HOURS = int(os.environ["BKUP_INTERVAL_HOURS"])
@@ -112,14 +115,18 @@ def rsync_cmd(src, dst, dry_run=False):
     return cmd
 
 
-def run(cmd):
-    return subprocess.run(
+def run(cmd, ok_codes=(0,)):
+    # Never add check=True here: it raises before the ok_codes check below, so
+    # exit codes the caller accepts would crash the caller instead.
+    proc = subprocess.run(
         cmd,
-        check=True,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-    ).stdout
+    )
+    if proc.returncode not in ok_codes:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout)
+    return proc.stdout
 
 
 def extract_value(output, name):
@@ -312,7 +319,7 @@ def sync_jfs_files(s3_client, period_prefix, quota, src, dst):
     global quota_exceeded
 
     print("Starting sandbox backup dry-run...", flush=True)
-    dry_output = run(rsync_cmd(src, dst, dry_run=True))
+    dry_output = run(rsync_cmd(src, dst, dry_run=True), RSYNC_OK_CODES)
     print(dry_output, end="", flush=True)
     stats = extract_billable_stats(dry_output)
 
@@ -323,7 +330,7 @@ def sync_jfs_files(s3_client, period_prefix, quota, src, dst):
 
     quota_exceeded = False
     print("Starting sandbox backup sync...", flush=True)
-    sync_output = run(rsync_cmd(src, dst))
+    sync_output = run(rsync_cmd(src, dst), RSYNC_OK_CODES)
     print(sync_output, end="", flush=True)
     print("Sandbox backup sync finished.", flush=True)
     return stats
