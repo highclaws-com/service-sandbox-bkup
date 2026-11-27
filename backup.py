@@ -353,9 +353,8 @@ def wait_pending_uploads():
 def upload_mummy_metadata():
     metadata_path = Path("/tmp/jfs_metadata.json")
     mummy_key = f"{JFS_S3_KEY_NAME}/mummy/metadata.json"
-    usage_key = f"{JFS_S3_KEY_NAME}/mummy/usage.json"
 
-    info_output = run(["juicefs", "info", "--recursive", BKUP_DST])
+    info_output = run(["juicefs", "info", "--recursive", "--strict", BKUP_DST])
     match = re.search(r"size:\s+.*?\(\s*(\d+)\s+Bytes\)", info_output)
     if not match:
         raise RuntimeError(f"Failed to parse JuiceFS backup size:\n{info_output}")
@@ -371,18 +370,14 @@ def upload_mummy_metadata():
         aws_access_key_id=AWS_ACCESS_KEY_ID,
         aws_secret_access_key=AWS_SECRET_ACCESS_KEY,
     )
-    s3_client.put_object(
-        Bucket=JFS_S3_BUCKET_NAME,
-        Key=usage_key,
-        Body=json.dumps({"bkup_bytes": bkup_bytes}),
-    )
-    # Unlike usage.json in memory, juicefs dump writes metadata.json to disk
-    # and it can be large, so stream it from a file handle.
+    # juicefs dump writes metadata.json to disk and it can be large, so stream
+    # it from a file handle.
     with metadata_path.open("rb") as f:
         s3_client.put_object(
             Bucket=JFS_S3_BUCKET_NAME,
             Key=mummy_key,
             Body=f,
+            Metadata={"bkup-bytes": str(bkup_bytes)},
         )
     metadata_path.unlink(missing_ok=True)
     print("Mummy metadata uploaded.", flush=True)
