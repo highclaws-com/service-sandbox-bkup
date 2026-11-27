@@ -336,6 +336,20 @@ def sync_jfs_files(s3_client, period_prefix, quota, src, dst):
     return stats
 
 
+def wait_pending_uploads():
+    # Writeback keeps blocks on local disk until uploaded. Publish metadata
+    # only when juicefs_staging_blocks is 0, i.e. every block is in S3.
+    while True:
+        # .stats has one "name value" pair per line, e.g.
+        #   juicefs_staging_blocks 5
+        #   juicefs_staging_block_bytes 20971520
+        lines = Path(BKUP_DST, ".stats").read_text().splitlines()
+        metrics = dict(line.split() for line in lines)
+        if float(metrics["juicefs_staging_blocks"]) == 0:
+            break
+        time.sleep(1)
+
+
 def upload_mummy_metadata():
     metadata_path = Path("/tmp/jfs_metadata.json")
     mummy_key = f"{JFS_S3_KEY_NAME}/mummy/metadata.json"
@@ -420,6 +434,7 @@ def backup_loop():
 
         touch_file(BKUP_DST, "last-backup-start.timestamp")
         if stats := sync_jfs_files(s3_client, period_prefix, quota, BKUP_SRC, BKUP_DST):
+            wait_pending_uploads()
             touch_file(BKUP_DST, "last-backup-finish.timestamp")
             upload_mummy_metadata()
             if not save_usage_stats(s3_client, period_prefix, stats):
