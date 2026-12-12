@@ -361,7 +361,7 @@ def upload_mummy_metadata():
     bkup_bytes = int(match.group(1))
 
     print("Dumping backup JuiceFS metadata...", flush=True)
-    run(["juicefs", "dump", JFS_META_BKUP, str(metadata_path)])
+    run(["juicefs", "dump", "--subdir", "/snapshot", JFS_META_BKUP, str(metadata_path)])
 
     print(f"Uploading mummy metadata to {mummy_key}...", flush=True)
     s3_client = boto3.client(
