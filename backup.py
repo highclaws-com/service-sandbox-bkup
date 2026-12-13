@@ -118,15 +118,12 @@ def rsync_cmd(src, dst, dry_run=False):
 def run(cmd, ok_codes=(0,)):
     # Never add check=True here: it raises before the ok_codes check below, so
     # exit codes the caller accepts would crash the caller instead.
-    proc = subprocess.run(
-        cmd,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-    )
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+    if proc.stderr:
+        print(proc.stderr, file=sys.stderr, end="", flush=True)
     if proc.returncode not in ok_codes:
-        raise subprocess.CalledProcessError(proc.returncode, cmd, proc.stdout)
-    return proc.stdout
+        proc.check_returncode()
+    return proc
 
 
 def extract_value(output, name):
@@ -319,7 +316,7 @@ def sync_jfs_files(s3_client, period_prefix, quota, src, dst):
     global quota_exceeded
 
     print("Starting sandbox backup dry-run...", flush=True)
-    dry_output = run(rsync_cmd(src, dst, dry_run=True), RSYNC_OK_CODES)
+    dry_output = run(rsync_cmd(src, dst, dry_run=True), RSYNC_OK_CODES).stdout
     print(dry_output, end="", flush=True)
     stats = extract_billable_stats(dry_output)
 
@@ -330,8 +327,19 @@ def sync_jfs_files(s3_client, period_prefix, quota, src, dst):
 
     quota_exceeded = False
     print("Starting sandbox backup sync...", flush=True)
-    sync_output = run(rsync_cmd(src, dst), RSYNC_OK_CODES)
-    print(sync_output, end="", flush=True)
+    proc = run(rsync_cmd(src, dst), RSYNC_OK_CODES)
+    print(proc.stdout, end="", flush=True)
+    pattern = rf'"{src}/(.+)": Input/output error \(5\)$'
+    for name in set(re.findall(pattern, proc.stderr, re.MULTILINE)):
+        path = Path(dst) / name
+        if path.parent.resolve().is_relative_to(dst):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            print(f"Removed backup file {path} after rsync source I/O error", flush=True)
+        else:
+            print(f"Unexpected path outside backup root: {path}", file=sys.stderr, flush=True)
     print("Sandbox backup sync finished.", flush=True)
     return stats
 
@@ -354,7 +362,7 @@ def upload_mummy_metadata():
     metadata_path = Path("/tmp/jfs_metadata.json")
     mummy_key = f"{JFS_S3_KEY_NAME}/mummy/metadata.json"
 
-    info_output = run(["juicefs", "info", "--recursive", "--strict", BKUP_DST])
+    info_output = run(["juicefs", "info", "--recursive", "--strict", BKUP_DST]).stdout
     match = re.search(r"size:\s+.*?\(\s*(\d+)\s+Bytes\)", info_output)
     if not match:
         raise RuntimeError(f"Failed to parse JuiceFS backup size:\n{info_output}")
