@@ -438,8 +438,8 @@ def backup_loop():
         touch_file(BKUP_DST, "last-backup-start.timestamp")
         if stats := sync_jfs_files(s3_client, period_prefix, quota, BKUP_SRC, BKUP_DST):
             wait_pending_uploads()
-            touch_file(BKUP_DST, "last-backup-finish.timestamp")
             upload_mummy_metadata()
+            touch_file(BKUP_DST, "last-backup-finish.timestamp")
             if not save_usage_stats(s3_client, period_prefix, stats):
                 print("Fatal error updating usage stats. Terminating backup process.", flush=True)
                 os._exit(1)
