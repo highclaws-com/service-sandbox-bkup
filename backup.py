@@ -14,7 +14,7 @@ from pathlib import Path
 
 import boto3
 import botocore.exceptions
-from fastapi import FastAPI
+from fastapi import Body, FastAPI
 import uvicorn
 
 
@@ -25,6 +25,7 @@ EXCLUDES = [
     "/.trash",
     "/last-backup-start.timestamp",
     "/last-backup-finish.timestamp",
+    "/auto-backup.json",
 ]
 USAGE_BUCKET_NAME = "sandbox-usage"
 # 23/24: rsync skipped unreadable/vanished files but synced the rest. Raising on
@@ -32,7 +33,6 @@ USAGE_BUCKET_NAME = "sandbox-usage"
 RSYNC_OK_CODES = (0, 23, 24)
 BKUP_SRC = os.environ["BKUP_SRC"]
 BKUP_DST = os.environ["BKUP_DST"]
-BKUP_INTERVAL_HOURS = int(os.environ["BKUP_INTERVAL_HOURS"])
 JFS_S3_KEY_NAME = os.environ["JFS_S3_KEY_NAME"]
 JFS_S3_ENDPOINT = os.environ["JFS_S3_ENDPOINT"]
 JFS_S3_BUCKET_NAME = os.environ["JFS_S3_BUCKET_NAME"]
@@ -93,6 +93,22 @@ def get_last_time():
         "end_time": end_time,
         "quota_exceeded": quota_exceeded,
     }
+
+
+@app.get("/api/v1/auto-backup")
+def get_auto_backup():
+    try:
+        return json.loads(Path(BKUP_DST, "auto-backup.json").read_text())
+    except FileNotFoundError:
+        return {"interval_hours": 6}
+
+
+@app.put("/api/v1/auto-backup")
+def set_auto_backup(interval_hours: float = Body(embed=True, ge=1, le=170)):
+    Path(BKUP_DST, "auto-backup.json").write_text(
+        json.dumps({"interval_hours": interval_hours}),
+    )
+    return get_auto_backup()
 
 
 @app.post("/api/v1/trigger")
@@ -400,10 +416,16 @@ def touch_file(dst, filename):
 
 
 def backup_loop():
-    interval_seconds = BKUP_INTERVAL_HOURS * 3600
+    start_file = Path(BKUP_DST, "last-backup-start.timestamp")
+    last_attempt = start_file.stat().st_mtime if start_file.exists() else 0
 
     while True:
+        print("Sleeping until the next backup is due.", flush=True)
+        while time.time() < last_attempt + get_auto_backup()["interval_hours"] * 3600:
+            if force_sync.wait(60):
+                break
         force_sync.clear()
+        last_attempt = time.time()
 
         s3_client = boto3.client(
             "s3",
@@ -423,16 +445,12 @@ def backup_loop():
         # atomic, so readers see either the old quota file or the new one.
         quota = read_s3_json(s3_client, quota_key)
         if quota is None:
-            print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
-            force_sync.wait(interval_seconds)
             continue
 
         try:
             period_prefix = validate_and_get_period_prefix(user_str, quota)
         except Exception as e:
             print(f"Invalid quota file {USAGE_BUCKET_NAME}/{quota_key}: {e}", flush=True)
-            print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
-            force_sync.wait(interval_seconds)
             continue
 
         touch_file(BKUP_DST, "last-backup-start.timestamp")
@@ -443,9 +461,6 @@ def backup_loop():
             if not save_usage_stats(s3_client, period_prefix, stats):
                 print("Fatal error updating usage stats. Terminating backup process.", flush=True)
                 os._exit(1)
-
-        print(f"Sleeping {BKUP_INTERVAL_HOURS}h.", flush=True)
-        force_sync.wait(interval_seconds)
 
 
 def backup_loop_or_exit():
