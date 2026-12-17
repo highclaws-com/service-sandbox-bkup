@@ -416,10 +416,15 @@ def touch_file(dst, filename):
 
 
 def backup_loop():
+    # No backup runs at startup, so drop a stale start marker that the UI
+    # would show as unfinished. Also read the finish marker, in case an
+    # earlier startup already dropped it.
     start_file = Path(BKUP_DST, "last-backup-start.timestamp")
-    last_attempt = start_file.stat().st_mtime if start_file.exists() else 0
-    # No backup is running at startup; drop a marker restored from a snapshot
-    # so the UI does not report an unfinished backup.
+    finish_file = Path(BKUP_DST, "last-backup-finish.timestamp")
+    last_attempt = max(
+        (f.stat().st_mtime for f in (start_file, finish_file) if f.exists()),
+        default=0,
+    )
     start_file.unlink(missing_ok=True)
 
     while True:
