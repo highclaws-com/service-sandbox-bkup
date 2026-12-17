@@ -418,6 +418,9 @@ def touch_file(dst, filename):
 def backup_loop():
     start_file = Path(BKUP_DST, "last-backup-start.timestamp")
     last_attempt = start_file.stat().st_mtime if start_file.exists() else 0
+    # No backup is running at startup; drop a marker restored from a snapshot
+    # so the UI does not report an unfinished backup.
+    start_file.unlink(missing_ok=True)
 
     while True:
         print("Sleeping until the next backup is due.", flush=True)
